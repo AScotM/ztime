@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
+from pathlib import Path
 import json
 import math
 import random
@@ -15,17 +18,17 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 
 APP_NAME = "ztime"
-APP_VERSION = "0.2.0"
+APP_VERSION = "1.0.0"
 
 
-@dataclass(slots=True)
+@dataclass
 class Sample:
     ts: float
     value: float
     source: str
 
 
-@dataclass(slots=True)
+@dataclass
 class BucketStats:
     count: int = 0
     mean: float = 0.0
@@ -90,7 +93,7 @@ class BucketStats:
         return result
 
 
-@dataclass(slots=True)
+@dataclass
 class EWMABaseline:
     alpha: float
     count: int = 0
@@ -116,8 +119,7 @@ class EWMABaseline:
         )
 
         self.variance = (
-            self.alpha * (delta * delta)
-            + (1.0 - self.alpha) * self.variance
+            (1.0 - self.alpha) * (self.variance + self.alpha * delta * delta)
         )
 
         self.count += 1
@@ -147,7 +149,7 @@ class EWMABaseline:
         }
 
 
-@dataclass(slots=True)
+@dataclass
 class Detection:
     ts: float
     source: str
@@ -168,7 +170,7 @@ class Detection:
         return asdict(self)
 
 
-@dataclass(slots=True)
+@dataclass
 class EngineConfig:
     min_bucket_samples: int = 5
     history_size: int = 168
@@ -176,6 +178,10 @@ class EngineConfig:
     zscore_crit: float = 4.0
     ewma_alpha: float = 0.25
     freeze_on_critical: bool = True
+    absolute_floor: float = 0.001
+    relative_floor: float = 0.01
+    max_sources: int = 128
+    event_limit: int = 1000
 
 
 BucketKey = Tuple[str, str]
@@ -196,6 +202,12 @@ class TimeBucketZScore:
         )
 
         self.last_detection: Optional[Detection] = None
+        self.sources = set()
+        self.latest = {}
+        self.status = "warmup"
+        self.total = 0
+        self.counts = defaultdict(int)
+        self.heat = defaultdict(int)
 
     def bucket_key(self, ts: float) -> str:
         dt = datetime.fromtimestamp(
@@ -209,6 +221,12 @@ class TimeBucketZScore:
         self,
         sample: Sample,
     ) -> Optional[Detection]:
+        if sample.source not in self.sources and len(self.sources) >= self.config.max_sources:
+            raise ValueError("source limit reached")
+        if sample.ts < self.latest.get(sample.source, -math.inf):
+            raise ValueError("out-of-order sample")
+        self.sources.add(sample.source)
+        self.latest[sample.source] = sample.ts
         bucket = self.bucket_key(sample.ts)
         key = (sample.source, bucket)
 
@@ -223,21 +241,21 @@ class TimeBucketZScore:
 
         bucket_ready = (
             stats.count >= self.config.min_bucket_samples
-            and stats.stdev > 0.0
+            
         )
 
         ewma_ready = (
             ewma.count >= self.config.min_bucket_samples
-            and ewma.stdev > 0.0
+            
         )
 
         if bucket_ready:
             bucket_z = (
                 value - stats.mean
-            ) / stats.stdev
+            ) / max(stats.stdev, self.config.absolute_floor, abs(stats.mean) * self.config.relative_floor)
 
         if ewma_ready:
-            ewma_z = ewma.zscore(value)
+            ewma_z = (value - ewma.mean) / max(ewma.stdev, self.config.absolute_floor, abs(ewma.mean) * self.config.relative_floor)
 
         bucket_score = abs(bucket_z)
         ewma_score = abs(ewma_z)
@@ -247,7 +265,7 @@ class TimeBucketZScore:
             ewma_score,
         )
 
-        severity = "healthy"
+        severity = "healthy" if bucket_ready or ewma_ready else "warmup"
         reason = "normal"
 
         if score >= self.config.zscore_crit:
@@ -255,7 +273,7 @@ class TimeBucketZScore:
         elif score >= self.config.zscore_warn:
             severity = "warning"
 
-        if severity != "healthy":
+        if severity in ("warning", "critical"):
             bucket_alert = (
                 bucket_score >= self.config.zscore_warn
             )
@@ -279,7 +297,7 @@ class TimeBucketZScore:
 
         detection = None
 
-        if severity != "healthy":
+        if severity in ("warning", "critical"):
             detection = Detection(
                 ts=sample.ts,
                 source=sample.source,
@@ -308,6 +326,11 @@ class TimeBucketZScore:
             history.append(value)
             ewma.push(value)
 
+        self.status = severity
+        self.total += 1
+        self.counts[severity] += 1
+        if detection:
+            self.heat[bucket] += 1
         return detection
 
     def bucket_snapshot(
@@ -363,6 +386,8 @@ class TimeBucketZScore:
 
         return {
             "config": asdict(self.config),
+            "total": self.total,
+            "counts": dict(self.counts),
             "bucket_count": len(
                 self.history_by_bucket
             ),
@@ -467,9 +492,9 @@ class InputReader:
                 )
             ).strip()
 
-            if not src:
+            if not src or len(src) > 256 or any(not c.isprintable() for c in src):
                 sys.stderr.write(
-                    "Warning: Source must not be empty\n"
+                    "Warning: Source must be printable and 1–256 characters\n"
                 )
                 continue
 
@@ -501,9 +526,9 @@ class DemoGenerator:
         )
 
         spike_points = {
-            int(points * 0.35),
-            int(points * 0.70),
-            int(points * 0.85),
+            int(points * 0.80),
+            int(points * 0.90),
+            int(points * 0.95),
         }
 
         for i in range(points):
@@ -553,6 +578,7 @@ class DemoGenerator:
 
 
 class Renderer:
+    status = "warmup"
     @staticmethod
     def render_text(
         sample: Sample,
@@ -570,7 +596,7 @@ class Renderer:
                 f"{dt} "
                 f"source={sample.source} "
                 f"value={sample.value:.3f} "
-                f"status=healthy"
+                f"status={Renderer.status}"
             )
 
         return (
@@ -596,6 +622,7 @@ class Renderer:
             "app": APP_NAME,
             "version": APP_VERSION,
             "sample": asdict(sample),
+            "status": Renderer.status,
             "detection": (
                 detection.to_dict()
                 if detection
@@ -634,7 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--points",
         type=int,
-        default=1008,
+        default=1344,
     )
 
     parser.add_argument(
@@ -701,12 +728,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--bucket-source",
     )
 
+    parser.add_argument("--version", action="version", version=APP_VERSION)
+    parser.add_argument("--state", type=Path, help="Load and save private baseline state")
+    parser.add_argument("--absolute-floor", type=float, default=0.001)
+    parser.add_argument("--relative-floor", type=float, default=0.01)
+    parser.add_argument("--max-sources", type=int, default=128)
+    parser.add_argument("--event-limit", type=int, default=1000)
+    parser.add_argument("--dashboard", action="store_true", help="Print weekly anomaly heatmap at end")
+    parser.add_argument("--alerts-only", action="store_true")
     return parser
 
 
 def validate_args(
     args: argparse.Namespace,
 ) -> None:
+    for number in (args.zscore_warn, args.zscore_crit, args.ewma_alpha, args.absolute_floor, args.relative_floor):
+        if not math.isfinite(number):
+            raise ValueError("configuration must be finite")
+    if args.absolute_floor <= 0 or args.relative_floor < 0 or args.max_sources < 1 or args.event_limit < 1:
+        raise ValueError("invalid floor or resource limit")
+    if args.dashboard and args.json:
+        raise ValueError("dashboard requires text output")
+    if not args.source or len(args.source) > 256 or any(not c.isprintable() for c in args.source):
+        raise ValueError("invalid source label")
     if args.points < 1:
         raise ValueError(
             "points must be greater than zero"
@@ -773,6 +817,73 @@ def validate_args(
         args.json = True
 
 
+def save_state(engine, path):
+    """Write a versioned checkpoint atomically, with owner-only permissions."""
+    payload = {
+        "schema": 1,
+        "config": asdict(engine.config),
+        "latest": engine.latest,
+        "buckets": [
+            {"source": key[0], "bucket": key[1], "history": list(history),
+             "ewma": asdict(engine.ewma_by_bucket[key])}
+            for key, history in engine.history_by_bucket.items()
+        ],
+    }
+    fd, temporary = tempfile.mkstemp(prefix=".ztime-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(payload, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load_state(engine, path):
+    """Reject incompatible or invalid checkpoints before accepting observations."""
+    with path.open() as stream:
+        payload = json.load(stream)
+    if payload["schema"] != 1 or payload["config"] != asdict(engine.config):
+        raise ValueError("incompatible checkpoint configuration")
+    latest = payload["latest"]
+    if len(latest) > engine.config.max_sources or any(not math.isfinite(v) for v in latest.values()):
+        raise ValueError("invalid source state")
+    for item in payload["buckets"]:
+        key = (item["source"], item["bucket"])
+        if key[0] not in latest or key[1] not in {f"{d}-{h:02d}" for d in range(7) for h in range(24)}:
+            raise ValueError("invalid bucket key")
+        history = item["history"]
+        baseline = EWMABaseline(**item["ewma"])
+        if len(history) > engine.config.history_size or not all(math.isfinite(v) for v in history):
+            raise ValueError("invalid history")
+        if baseline.count < len(history) or baseline.variance < 0 or baseline.alpha != engine.config.ewma_alpha or not all(math.isfinite(v) for v in (baseline.mean, baseline.variance)):
+            raise ValueError("invalid EWMA")
+        engine.history_by_bucket[key].extend(history)
+        engine.ewma_by_bucket[key] = baseline
+    engine.latest.update(latest)
+    engine.sources.update(latest)
+
+
+def render_dashboard(engine):
+    """Render a compact, ASCII-safe weekly alert frequency map."""
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    def paint(text, code):
+        return f"\033[{code}m{text}\033[0m" if color else text
+    print(paint("ZTIME / TEMPORAL INTELLIGENCE", "1;36"))
+    print(f"Observations: {engine.total}   Sources: {len(engine.sources)}")
+    print("  ".join(f"{key.upper()}: {engine.counts[key]}" for key in ("warmup", "healthy", "warning", "critical")))
+    print("UTC  " + " ".join(f"{h:02d}" for h in range(24)))
+    for day, name in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")):
+        cells = []
+        for hour in range(24):
+            count = engine.heat[f"{day}-{hour:02d}"]
+            cells.append(paint(f"{min(count,99):02d}" if count else "..", "33" if count else "90"))
+        print(name + "  " + " ".join(cells))
+    print("Cells: alert counts for this run; .. = no alerts (including unobserved hours).")
+
+
 def main(
     argv: Optional[List[str]] = None,
 ) -> int:
@@ -794,12 +905,22 @@ def main(
         zscore_crit=args.zscore_crit,
         ewma_alpha=args.ewma_alpha,
         freeze_on_critical=args.freeze_on_critical,
+        absolute_floor=args.absolute_floor,
+        relative_floor=args.relative_floor,
+        max_sources=args.max_sources,
+        event_limit=args.event_limit,
     )
 
     engine = TimeBucketZScore(
         config
     )
 
+    if args.state and args.state.exists():
+        try:
+            load_state(engine, args.state)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"State error: {exc}", file=sys.stderr)
+            return 1
     if args.demo:
         samples = DemoGenerator(
             args.source
@@ -812,19 +933,24 @@ def main(
             args.source,
         )
 
-    detections: List[Detection] = []
+    detections = deque(maxlen=config.event_limit)
+    detection_count = 0
 
     for sample in samples:
-        detection = engine.classify(
-            sample
-        )
+        try:
+            detection = engine.classify(sample)
+        except ValueError as exc:
+            print(f"Skipped sample: {exc}", file=sys.stderr)
+            continue
+        Renderer.status = engine.status
 
         if detection is not None:
+            detection_count += 1
             detections.append(
                 detection
             )
 
-        if not args.summary:
+        if not args.summary and not args.dashboard and (not args.alerts_only or detection is not None):
             if args.json:
                 line = Renderer.render_json(
                     sample,
@@ -847,6 +973,7 @@ def main(
         payload: Dict[str, Any] = {
             "app": APP_NAME,
             "version": APP_VERSION,
+            "detection_count": detection_count,
             "detections": [
                 detection.to_dict()
                 for detection in detections
@@ -892,7 +1019,7 @@ def main(
             )
 
             sys.stdout.write(
-                f"detections={len(detections)}\n"
+                f"detections={detection_count}\n"
             )
 
             if args.bucket:
@@ -953,6 +1080,14 @@ def main(
 
         sys.stdout.flush()
 
+    if args.dashboard:
+        render_dashboard(engine)
+    if args.state:
+        try:
+            save_state(engine, args.state)
+        except (OSError, ValueError) as exc:
+            print(f"State write error: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 
